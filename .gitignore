@@ -1,0 +1,64 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Builds and generated output
+dist/
+frontend/dist/
+frontend/dist-ssr/
+backend/bin/
+coverage/
+*.test
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Local media files
+videos/*
+!videos/.gitkeep
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.m4v
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.local
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+id_rsa*
+id_ed25519*
+
+# Logs and temporary files
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+tmp/
+temp/
+.cache/
+.vite/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
