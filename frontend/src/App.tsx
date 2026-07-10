@@ -69,7 +69,6 @@ type ServerMessage =
   | { type: 'users'; users: RoomUser[] }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'event'; event: RoomEvent }
-  | { type: 'webrtc-answer'; sdp: string }
 
 type RoomDetails = {
   state: RoomState
@@ -77,12 +76,14 @@ type RoomDetails = {
   shareUrl: string
 }
 
-const API_BASE =
-  import.meta.env.VITE_API_BASE ??
-  (window.location.port === '5173' ? `${window.location.protocol}//${window.location.hostname}:8080` : window.location.origin)
-const WS_BASE = API_BASE.replace(/^http/, 'ws')
+type ConnectionStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'room-not-found'
+
+const API_BASE = trimTrailingSlash(import.meta.env.VITE_API_BASE ?? '')
+const WS_BASE = trimTrailingSlash(import.meta.env.VITE_WS_BASE ?? wsBaseFromApiBase(API_BASE))
 const CHAT_EMOJIS = ['😀', '😂', '😍', '😮', '😢', '😡', '👍', '👏', '🙏', '🔥', '❤️', '💀', '👀', '🤔', '😎', '🍿', '🎬', '💯']
 const REACTION_LIMIT = 40
+const ROOM_NOT_FOUND_NOTICE = 'Sala no encontrada. Revisa el enlace o crea una nueva sala.'
+const DISCONNECTED_NOTICE = 'Sin conexión con la sala. Espera la reconexión.'
 
 function App() {
   const [path, setPath] = useState(window.location.pathname)
@@ -95,14 +96,14 @@ function App() {
 
   const navigate = (next: string) => {
     window.history.pushState(null, '', next)
-    setPath(next)
+    setPath(window.location.pathname)
   }
 
   const roomId = path.match(/^\/(?:r|room)\/([^/]+)/)?.[1]
-  return roomId ? <RoomPage roomId={roomId} /> : <HomePage onOpenRoom={(id) => navigate(`/r/${id}`)} />
+  return roomId ? <RoomPage roomId={roomId} /> : <HomePage onOpenRoom={navigate} />
 }
 
-function HomePage({ onOpenRoom }: { onOpenRoom: (roomId: string) => void }) {
+function HomePage({ onOpenRoom }: { onOpenRoom: (roomLocation: string) => void }) {
   const [videos, setVideos] = useState<VideoFile[]>([])
   const [selected, setSelected] = useState('')
   const [status, setStatus] = useState('Cargando videos')
@@ -127,11 +128,11 @@ function HomePage({ onOpenRoom }: { onOpenRoom: (roomId: string) => void }) {
     if (!selected) return
     setBusy(true)
     try {
-      const data = await api<{ roomId: string }>('/api/rooms', {
+      const data = await api<{ roomId: string; shareUrl?: string }>('/api/rooms', {
         method: 'POST',
         body: JSON.stringify({ videoId: selected }),
       })
-      onOpenRoom(data.roomId)
+      onOpenRoom(roomLocationFromShareUrl(data.shareUrl, data.roomId))
     } catch (error) {
       setStatus(errorText(error))
     } finally {
@@ -151,6 +152,7 @@ function HomePage({ onOpenRoom }: { onOpenRoom: (roomId: string) => void }) {
         <div className="video-list">
           {videos.map((video) => (
             <button
+              aria-pressed={selected === video.id}
               className={selected === video.id ? 'video-row selected' : 'video-row'}
               key={video.id}
               type="button"
@@ -171,6 +173,7 @@ function HomePage({ onOpenRoom }: { onOpenRoom: (roomId: string) => void }) {
 }
 
 function RoomPage({ roomId }: { roomId: string }) {
+  const roomToken = currentRoomToken()
   const [nameDraft, setNameDraft] = useState(() => localStorage.getItem('app-video-chat-name') || '')
   const [viewerName, setViewerName] = useState('')
   const [clientId, setClientId] = useState('')
@@ -191,11 +194,13 @@ function RoomPage({ roomId }: { roomId: string }) {
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [isPanelOpen, setIsPanelOpen] = useState(true)
   const [controlsVisible, setControlsVisible] = useState(true)
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle')
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const watchAreaRef = useRef<HTMLDivElement | null>(null)
   const seekBarRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const roomUnavailableRef = useRef(false)
   const serverOffsetRef = useRef(0)
   const chatListRef = useRef<HTMLDivElement | null>(null)
   const chatInputRef = useRef<HTMLInputElement | null>(null)
@@ -204,12 +209,20 @@ function RoomPage({ roomId }: { roomId: string }) {
   const pointerSeekingRef = useRef(false)
 
   const currentVideo = videos.find((video) => video.id === roomState?.videoId)
-  const mediaSrc = roomState?.videoId ? `${API_BASE}/media/${encodeURIComponent(roomState.videoId)}` : undefined
+  const mediaSrc = roomState?.videoId ? apiUrl(roomScopedPath(`/media/${encodeURIComponent(roomState.videoId)}`, roomId, roomToken, true)) : undefined
   const duration = Math.max(currentVideo?.duration || videoRef.current?.duration || 0, displayTime, dragTime || 0, 1)
   const shownTime = dragTime ?? displayTime
   const visibleUsers = users.length > 0 ? users : clientId ? [{ id: clientId, name: viewerName }] : []
   const selfUser = visibleUsers.find((user) => user.id === clientId)
   const otherUsers = visibleUsers.filter((user) => user.id !== clientId)
+  const isConnected = connectionStatus === 'open'
+
+  const markRoomNotFound = useCallback(() => {
+    roomUnavailableRef.current = true
+    setConnectionStatus('room-not-found')
+    setNotice(ROOM_NOT_FOUND_NOTICE)
+    wsRef.current?.close()
+  }, [])
 
   const syncVideoToState = useCallback(
     (state: RoomState | null) => {
@@ -219,7 +232,7 @@ function RoomPage({ roomId }: { roomId: string }) {
       const maxTime = Math.max(video.duration || 0, 1)
       const target = clamp(effectiveTime(state, serverOffsetRef.current), 0, maxTime)
       const drift = Math.abs(video.currentTime - target)
-      if (drift > (state.isPlaying ? 0.75 : 0.15)) {
+      if (drift > syncSeekThreshold(state)) {
         video.currentTime = target
       }
 
@@ -234,6 +247,19 @@ function RoomPage({ roomId }: { roomId: string }) {
     },
     [],
   )
+
+  const correctPlaybackDrift = useCallback(() => {
+    const video = videoRef.current
+    if (!video || !roomState || dragTime !== null || !Number.isFinite(video.currentTime)) return
+
+    const maxTime = Math.max(video.duration || 0, 1)
+    const target = clamp(effectiveTime(roomState, serverOffsetRef.current), 0, maxTime)
+    const drift = Math.abs(video.currentTime - target)
+    if (drift > syncSeekThreshold(roomState)) {
+      video.currentTime = target
+      setDisplayTime(target)
+    }
+  }, [dragTime, roomState])
 
   const applyState = useCallback(
     (state: RoomState) => {
@@ -294,14 +320,29 @@ function RoomPage({ roomId }: { roomId: string }) {
   useEffect(() => {
     let disposed = false
     let reconnectTimer = 0
+    let hasOpened = false
     if (!viewerName) return undefined
+    roomUnavailableRef.current = false
 
     const connect = () => {
-      const ws = new WebSocket(`${WS_BASE}/api/ws?room=${encodeURIComponent(roomId)}&name=${encodeURIComponent(viewerName)}`)
+      if (disposed || roomUnavailableRef.current) return
+
+      setConnectionStatus(hasOpened ? 'reconnecting' : 'connecting')
+      const ws = new WebSocket(`${WS_BASE}/api/ws?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(roomToken)}&name=${encodeURIComponent(viewerName)}`)
       wsRef.current = ws
+
+      ws.onopen = () => {
+        if (disposed || wsRef.current !== ws) return
+        hasOpened = true
+        setConnectionStatus('open')
+      }
 
       ws.onmessage = (event) => {
         const msg = JSON.parse(event.data) as ServerMessage
+        if (msg.type === 'error' && isRoomNotFoundMessage(msg.message)) {
+          markRoomNotFound()
+          return
+        }
         if (msg.type === 'hello') {
           setClientId(msg.clientId)
           setVideos(msg.videos)
@@ -321,10 +362,15 @@ function RoomPage({ roomId }: { roomId: string }) {
         if (msg.type === 'error') setNotice(msg.message)
       }
       ws.onclose = () => {
-        if (disposed) return
+        if (disposed || roomUnavailableRef.current || wsRef.current !== ws) return
+        setConnectionStatus(hasOpened ? 'reconnecting' : 'closed')
         reconnectTimer = window.setTimeout(connect, 1200)
       }
-      ws.onerror = () => setNotice('Conexion perdida')
+      ws.onerror = () => {
+        if (disposed || roomUnavailableRef.current || wsRef.current !== ws) return
+        setConnectionStatus(hasOpened ? 'reconnecting' : 'closed')
+        setNotice('Conexión perdida. Reintentando...')
+      }
     }
 
     connect()
@@ -334,7 +380,7 @@ function RoomPage({ roomId }: { roomId: string }) {
       window.clearTimeout(reconnectTimer)
       wsRef.current?.close()
     }
-  }, [applyState, roomId, triggerEmojiReactions, viewerName])
+  }, [applyState, markRoomNotFound, roomId, roomToken, triggerEmojiReactions, viewerName])
 
   useEffect(() => {
     chatListRef.current?.scrollTo({ top: chatListRef.current.scrollHeight })
@@ -342,17 +388,31 @@ function RoomPage({ roomId }: { roomId: string }) {
 
   useEffect(() => {
     if (!viewerName) return undefined
-    const timer = window.setInterval(async () => {
+    let stopped = false
+    let timer = 0
+
+    const loadRoomDetails = async () => {
+      if (stopped || roomUnavailableRef.current) return
       try {
-        const details = await api<RoomDetails>(`/api/rooms/${encodeURIComponent(roomId)}`)
+        const details = await api<RoomDetails>(roomScopedPath(`/api/rooms/${encodeURIComponent(roomId)}`, roomId, roomToken, false))
         setUsers(details.users)
         setShareUrl(details.shareUrl)
-      } catch {
-        // WebSocket reconnection handles visible connection errors.
+      } catch (error) {
+        if (isTerminalRoomError(error)) {
+          stopped = true
+          window.clearInterval(timer)
+          markRoomNotFound()
+        }
       }
-    }, 2000)
-    return () => window.clearInterval(timer)
-  }, [roomId, viewerName])
+    }
+
+    void loadRoomDetails()
+    timer = window.setInterval(loadRoomDetails, 2000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [markRoomNotFound, roomId, roomToken, viewerName])
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -381,9 +441,19 @@ function RoomPage({ roomId }: { roomId: string }) {
 
   const sendControl = useCallback((action: string, time: number) => {
     const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
-    ws.send(JSON.stringify({ type: 'control', action, time }))
-  }, [])
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setNotice(connectionStatus === 'room-not-found' ? ROOM_NOT_FOUND_NOTICE : DISCONNECTED_NOTICE)
+      return false
+    }
+
+    try {
+      ws.send(JSON.stringify({ type: 'control', action, time }))
+      return true
+    } catch (error) {
+      setNotice(errorText(error))
+      return false
+    }
+  }, [connectionStatus])
 
   const sendSyncStatus = useCallback(() => {
     const ws = wsRef.current
@@ -394,13 +464,17 @@ function RoomPage({ roomId }: { roomId: string }) {
 
   useEffect(() => {
     if (!viewerName || !mediaSrc) return undefined
-    const firstReport = window.setTimeout(sendSyncStatus, 300)
-    const timer = window.setInterval(sendSyncStatus, 1000)
+    const reportAndCorrect = () => {
+      correctPlaybackDrift()
+      sendSyncStatus()
+    }
+    const firstReport = window.setTimeout(reportAndCorrect, 300)
+    const timer = window.setInterval(reportAndCorrect, 1000)
     return () => {
       window.clearTimeout(firstReport)
       window.clearInterval(timer)
     }
-  }, [mediaSrc, sendSyncStatus, viewerName])
+  }, [correctPlaybackDrift, mediaSrc, sendSyncStatus, viewerName])
 
   const joinRoom = (event: FormEvent) => {
     event.preventDefault()
@@ -418,7 +492,11 @@ function RoomPage({ roomId }: { roomId: string }) {
     event.preventDefault()
     const text = chatText.trim()
     const ws = wsRef.current
-    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return
+    if (!text) return
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setNotice(connectionStatus === 'room-not-found' ? ROOM_NOT_FOUND_NOTICE : DISCONNECTED_NOTICE)
+      return
+    }
     ws.send(JSON.stringify({ type: 'chat', text }))
     setChatText('')
   }
@@ -447,18 +525,18 @@ function RoomPage({ roomId }: { roomId: string }) {
     if (!video || !roomState) return
 
     if (roomState.isPlaying) {
+      if (!sendControl('pause', video.currentTime)) return
       video.pause()
       setRoomState({ ...roomState, isPlaying: false, currentTime: video.currentTime, serverTime: Date.now(), updatedAt: Date.now() })
-      sendControl('pause', video.currentTime)
       sendSyncStatus()
       return
     }
 
+    if (!sendControl('play', video.currentTime)) return
     video.volume = volume
     video.muted = volume === 0
     void video.play().catch(() => setNotice('Pulsa Play otra vez para activar audio/video.'))
     setRoomState({ ...roomState, isPlaying: true, currentTime: video.currentTime, serverTime: Date.now(), updatedAt: Date.now() })
-    sendControl('play', video.currentTime)
     sendSyncStatus()
   }
 
@@ -466,9 +544,12 @@ function RoomPage({ roomId }: { roomId: string }) {
     const video = videoRef.current
     const next = clamp(time, 0, duration)
     setDragTime(null)
+    if (!sendControl('seek', next)) {
+      setDisplayTime(video?.currentTime ?? displayTime)
+      return
+    }
     setDisplayTime(next)
     if (video) video.currentTime = next
-    sendControl('seek', next)
     window.setTimeout(sendSyncStatus, 0)
   }
 
@@ -620,7 +701,7 @@ function RoomPage({ roomId }: { roomId: string }) {
                     aria-hidden="true"
                     style={{ '--preview-left': `${seekHover.left}%` } as CSSProperties}
                   >
-                    <img src={previewFrameUrl(roomState.videoId, seekHover.time, currentVideo?.modTime || 0)} alt="" draggable={false} />
+                    <img src={previewFrameUrl(roomState.videoId, seekHover.time, currentVideo?.modTime || 0, roomId, roomToken)} alt="" draggable={false} />
                     <time>{formatClock(seekHover.time)}</time>
                   </div>
                 )}
@@ -631,6 +712,7 @@ function RoomPage({ roomId }: { roomId: string }) {
                   aria-valuemin={0}
                   aria-valuenow={Math.floor(shownTime)}
                   aria-valuetext={`${formatClock(shownTime)} de ${formatClock(duration)}`}
+                  aria-disabled={!isConnected}
                   className="seek-bar"
                   role="slider"
                   tabIndex={0}
@@ -649,7 +731,13 @@ function RoomPage({ roomId }: { roomId: string }) {
               </div>
               <div className="controls-row">
                 <div className="control-left">
-                  <button className="control-button play-button" type="button" aria-label={roomState?.isPlaying ? 'Pausar' : 'Reproducir'} onClick={togglePlay}>
+                  <button
+                    className="control-button play-button"
+                    type="button"
+                    aria-label={roomState?.isPlaying ? 'Pausar' : 'Reproducir'}
+                    disabled={!isConnected}
+                    onClick={togglePlay}
+                  >
                     {roomState?.isPlaying ? <PauseIcon /> : <PlayIcon />}
                   </button>
                   <div className="time-display">
@@ -697,6 +785,9 @@ function RoomPage({ roomId }: { roomId: string }) {
             <div className="viewer-count">
               <span>Viendo ahora</span>
               <strong>{visibleUsers.length}</strong>
+            </div>
+            <div className={`connection-status ${connectionStatus}`} role="status">
+              {connectionStatusLabel(connectionStatus)}
             </div>
 
             <div className="viewer-person viewer-self">
@@ -768,7 +859,7 @@ function RoomPage({ roomId }: { roomId: string }) {
             <div className="chat-composer">
               <div className="emoji-picker" aria-label="Emojis">
                 {CHAT_EMOJIS.map((emoji) => (
-                  <button className="emoji-option" type="button" key={emoji} onClick={() => insertEmoji(emoji)}>
+                  <button className="emoji-option" type="button" key={emoji} aria-label={`Agregar emoji ${emoji}`} onClick={() => insertEmoji(emoji)}>
                     {emoji}
                   </button>
                 ))}
@@ -783,7 +874,7 @@ function RoomPage({ roomId }: { roomId: string }) {
                   value={chatText}
                   onChange={(event) => setChatText(event.target.value)}
                 />
-                <button className="send-button" type="submit" aria-label="Enviar mensaje" disabled={!chatText.trim()}>
+                <button className="send-button" type="submit" aria-label="Enviar mensaje" disabled={!chatText.trim() || !isConnected}>
                   <SendIcon />
                 </button>
               </form>
@@ -864,13 +955,67 @@ function SyncIndicator({ user }: { user?: RoomUser }) {
   )
 }
 
+class ApiError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const headers = new Headers(init.headers)
+  if (init.body != null && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  const response = await fetch(apiUrl(path), {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...init.headers },
+    headers,
   })
-  if (!response.ok) throw new Error(await response.text())
+  if (!response.ok) throw new ApiError(response.status, (await response.text()) || response.statusText)
   return response.json() as Promise<T>
+}
+
+function apiUrl(path: string) {
+  return `${API_BASE}${path}`
+}
+
+function currentRoomToken() {
+  return new URLSearchParams(window.location.search).get('token') || ''
+}
+
+function roomLocationFromShareUrl(shareUrl: string | undefined, roomId: string) {
+  if (!shareUrl) return `/r/${roomId}`
+  try {
+    const url = new URL(shareUrl, window.location.origin)
+    return `${url.pathname}${url.search}`
+  } catch {
+    return `/r/${roomId}`
+  }
+}
+
+function roomScopedPath(path: string, roomId: string, token: string, includeRoom: boolean) {
+  const url = new URL(path, window.location.origin)
+  if (includeRoom) url.searchParams.set('room', roomId)
+  if (token) url.searchParams.set('token', token)
+  return `${url.pathname}${url.search}`
+}
+
+function trimTrailingSlash(value: string) {
+  return value.replace(/\/+$/, '')
+}
+
+function wsBaseFromApiBase(apiBase: string) {
+  const url = new URL(apiBase || '/', window.location.origin)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.toString()
+}
+
+function syncSeekThreshold(state: RoomState) {
+  return state.isPlaying ? 0.75 : 0.15
 }
 
 function effectiveTime(state: RoomState, clientMinusServerMs: number) {
@@ -903,13 +1048,25 @@ function seekHoverFromRect(rect: DOMRect, clientX: number, duration: number): Se
   }
 }
 
-function previewFrameUrl(videoId: string, time: number, version: number) {
+function previewFrameUrl(videoId: string, time: number, version: number, roomId: string, token: string) {
   const second = Math.max(0, Math.floor(time))
-  return `${API_BASE}/api/preview-frame/${encodeURIComponent(videoId)}?t=${second}&v=${version}`
+  return apiUrl(roomScopedPath(`/api/preview-frame/${encodeURIComponent(videoId)}?t=${second}&v=${version}`, roomId, token, true))
 }
 
 function shortId(id: string) {
   return id ? id.slice(0, 6) : '...'
+}
+
+function connectionStatusLabel(status: ConnectionStatus) {
+  const labels: Record<ConnectionStatus, string> = {
+    idle: 'Sin conectar',
+    connecting: 'Conectando',
+    open: 'Conectado',
+    reconnecting: 'Reconectando',
+    closed: 'Sin conexión',
+    'room-not-found': 'Sala no encontrada',
+  }
+  return labels[status]
 }
 
 function syncIndicatorState(user?: RoomUser) {
@@ -928,6 +1085,14 @@ function syncIndicatorState(user?: RoomUser) {
     className: 'drift',
     title: ahead ? `${value}s adelantado frente a la sala` : `${value}s atrasado frente a la sala`,
   }
+}
+
+function isTerminalRoomError(error: unknown) {
+  return error instanceof ApiError && (error.status === 403 || (error.status === 404 && isRoomNotFoundMessage(error.message)))
+}
+
+function isRoomNotFoundMessage(message: string) {
+  return /room not found|sala no encontrada/i.test(message)
 }
 
 function extractReactionEmojis(text: string) {

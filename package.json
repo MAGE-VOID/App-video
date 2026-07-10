@@ -3,12 +3,12 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "npm run build && npm run dev:backend",
+    "dev": "node scripts/dev.mjs",
     "dev:backend": "cross-env FFMPEG_PATH=D:/ffmpeg/bin/ffmpeg.exe go run ./backend/cmd/server",
     "dev:vite": "npm run dev --prefix frontend -- --host 0.0.0.0",
     "build": "npm run build --prefix frontend",
     "start": "npm run build && cross-env FFMPEG_PATH=D:/ffmpeg/bin/ffmpeg.exe go run ./backend/cmd/server",
-    "test": "go test ./backend/..."
+    "test": "go test ./backend/... && npm run lint --prefix frontend && npm run build --prefix frontend"
   },
   "devDependencies": {
     "cross-env": "^10.1.0"

@@ -1,64 +1,86 @@
 # App Video
 
-Aplicacion web tipo Teleparty local con Vite, React, Go, WebSocket, Pion WebRTC y FFmpeg.
+Aplicacion web tipo Teleparty para ver videos locales sincronizados en navegador.
+
+La arquitectura actual usa reproduccion del navegador desde `/media`, WebSocket para estado/chat/sincronizacion y FFmpeg para duracion, miniaturas y conversion local de `.mkv` a MP4 compatible. No usa VLC, HLS ni WebRTC.
 
 ## Requisitos
 
 - Go 1.26+
 - Node.js 22+
 - FFmpeg instalado o `FFMPEG_PATH` apuntando al binario. En esta maquina se usa `D:/ffmpeg/bin/ffmpeg.exe`.
-- Puerto 8080 abierto en firewall/router si quieres entrar desde otra red
-- TURN configurado si los usuarios estan en NAT restrictivo o red corporativa
+- Videos compatibles directos: `.mp4`, `.webm`, `.m4v`
+- Videos `.mkv` soportados mediante conversion/cache local con FFmpeg
 
-## Ejecutar en desarrollo
+## Instalacion
 
 Desde la raiz del proyecto:
 
 ```powershell
 npm install
 npm install --prefix frontend
+```
+
+## Desarrollo
+
+```powershell
 npm run dev
 ```
 
-Abre la app:
+Esto levanta:
+
+- Backend Go en `http://localhost:8080`
+- Vite con hot reload en `http://localhost:5173`
+
+En desarrollo abre:
 
 ```txt
-http://localhost:8080
+http://localhost:5173
 ```
 
-Si quieres HMR de Vite por separado, usa `npm run dev:vite` y abre `http://localhost:5173`.
-
-## Ejecutar en produccion local
+## Produccion local
 
 ```powershell
-cd frontend
-npm install
-npm run build
-cd ..
-$env:VIDEO_DIR = ".\videos"
-$env:PORT = "8080"
-go run .\backend\cmd\server
+npm run start
 ```
 
-Abre:
+Esto genera `frontend/dist` y sirve la app desde Go:
 
 ```txt
 http://localhost:8080
+```
+
+## Comandos
+
+```powershell
+npm run dev       # backend + Vite
+npm run build     # build frontend
+npm run start     # build frontend + backend en 8080
+npm test          # tests Go + lint/build frontend
+```
+
+Tambien puedes correr partes por separado:
+
+```powershell
+npm run dev:backend
+npm run dev:vite
 ```
 
 ## Videos
 
-Coloca archivos en:
+Coloca tus videos en:
 
 ```txt
 ./videos
 ```
 
-Extensiones aceptadas:
+Formatos aceptados:
 
 ```txt
-.mp4 .mkv .mov .webm .avi .m4v
+.mp4 .webm .m4v .mkv
 ```
+
+Los `.mkv` se convierten automaticamente a MP4 la primera vez que se reproducen y se guardan en cache temporal del sistema. La primera carga puede tardar segun el tamano del archivo y la velocidad del equipo. `.avi` no se lista.
 
 ## Variables de entorno
 
@@ -66,33 +88,46 @@ Extensiones aceptadas:
 PORT=8080
 PUBLIC_HOST=mi-ip-o-dominio:8080
 VIDEO_DIR=./videos
-STUN_URL=stun:stun.l.google.com:19302
-TURN_URL=
-TURN_USERNAME=
-TURN_PASSWORD=
 FFMPEG_PATH=ffmpeg
+ALLOWED_ORIGINS=http://localhost:5173,http://localhost:8080
+ROOM_TTL=30m
 ```
 
-Si compartes fuera de tu red local, configura `PUBLIC_HOST` para que la sala genere una URL como:
+Notas:
+
+- `PUBLIC_HOST` controla el host del link compartido si quieres forzarlo manualmente. Si esta vacio, el link usa el origen desde el que abriste la app, por ejemplo `http://100.110.134.102:5173`.
+- `ALLOWED_ORIGINS` es una lista separada por comas. Si esta vacia, se permiten localhost, LAN, Tailscale/CGNAT, el mismo host de la request y `PUBLIC_HOST` para desarrollo. Si la configuras, queda como lista estricta.
+- `ROOM_TTL` elimina salas vacias despues del tiempo indicado.
+- Cada sala genera un `token` en la URL compartida.
+
+Ejemplo de link:
 
 ```txt
-http://TU_IP_PUBLICA:8080/r/abc1234
+http://TU_IP_PUBLICA:8080/r/abc1234?token=...
 ```
+
+## Seguridad
+
+La app esta pensada para uso local o LAN controlada. Si expones el puerto a internet:
+
+- configura `PUBLIC_HOST`
+- configura `ALLOWED_ORIGINS`
+- abre solo el puerto necesario en firewall/router
+- comparte solo URLs con token
 
 ## Como probar
 
-1. Copia un video a `./videos`.
-2. Arranca backend y frontend.
-3. Crea una sala desde la pantalla inicial.
-4. Abre la URL de la sala en dos navegadores.
-5. Pulsa play, pausa o mueve la barra de tiempo.
-6. Verifica que ambos navegadores reciban el mismo estado.
+1. Copia un `.mp4`, `.webm`, `.m4v` o `.mkv` a `./videos`.
+2. Ejecuta `npm run dev`.
+3. Abre `http://localhost:5173`.
+4. Crea una sala.
+5. Abre el link compartido en otro navegador.
+6. Prueba play, pausa, seek, chat y reacciones.
 
-## Notas tecnicas
+## Verificacion
 
-- No usa VLC ni HLS.
-- FFmpeg transcodifica a VP8 y Opus por RTP local.
-- Go/Pion reenvia esos paquetes como WebRTC a los navegadores.
-- El servidor mantiene el estado autoritativo de la sala en memoria.
-- Al hacer seek o cambiar video, FFmpeg se reinicia desde el nuevo tiempo.
-- STUN puede no bastar en redes restrictivas; usa TURN para produccion real.
+```powershell
+go -C backend test ./...
+npm run lint --prefix frontend
+npm run build --prefix frontend
+```

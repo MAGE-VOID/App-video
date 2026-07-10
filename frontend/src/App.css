@@ -312,6 +312,25 @@ button:disabled {
   white-space: nowrap;
 }
 
+.connection-status {
+  min-width: 0;
+  overflow: hidden;
+  color: #a0a8b1;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection-status.open {
+  color: #8fd19e;
+}
+
+.connection-status.reconnecting,
+.connection-status.closed,
+.connection-status.room-not-found {
+  color: #f0bd73;
+}
+
 .viewer-person {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, auto);
@@ -1097,5 +1116,9 @@ time {
 @media (prefers-reduced-motion: reduce) {
   .player-controls {
     transition: none;
+  }
+
+  .reaction-layer {
+    display: none;
   }
 }
