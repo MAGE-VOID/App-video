@@ -29,13 +29,13 @@ npm run dev
 
 Esto levanta:
 
-- Backend Go en `http://localhost:8080`
-- Vite con hot reload en `http://localhost:5173`
+- Vite con hot reload en `http://localhost:8080`
+- Backend Go interno en `http://localhost:8081` (Vite lo expone mediante proxy)
 
 En desarrollo abre:
 
 ```txt
-http://localhost:5173
+http://localhost:8080
 ```
 
 ## Produccion local
@@ -89,21 +89,21 @@ PORT=8080
 PUBLIC_HOST=mi-ip-o-dominio:8080
 VIDEO_DIR=./videos
 FFMPEG_PATH=ffmpeg
-ALLOWED_ORIGINS=http://localhost:5173,http://localhost:8080
+ALLOWED_ORIGINS=http://localhost:8080
 ROOM_TTL=30m
 ```
 
 Notas:
 
-- `PUBLIC_HOST` controla el host del link compartido si quieres forzarlo manualmente. Si esta vacio, el link usa el origen desde el que abriste la app, por ejemplo `http://100.110.134.102:5173`.
+- `PUBLIC_HOST` controla el host del link compartido en produccion si quieres forzarlo manualmente. En desarrollo, `npm run dev` usa el origen desde el que abriste la app, por ejemplo `http://100.110.134.102:8080`.
 - `ALLOWED_ORIGINS` es una lista separada por comas. Si esta vacia, se permiten localhost, LAN, Tailscale/CGNAT, el mismo host de la request y `PUBLIC_HOST` para desarrollo. Si la configuras, queda como lista estricta.
 - `ROOM_TTL` elimina salas vacias despues del tiempo indicado.
-- Cada sala genera un `token` en la URL compartida.
+- Cada sala usa un codigo aleatorio de 5 caracteres como acceso.
 
 Ejemplo de link:
 
 ```txt
-http://TU_IP_PUBLICA:8080/r/abc1234?token=...
+http://TU_IP_PUBLICA:8080/r/a7K2p
 ```
 
 ## Seguridad
@@ -113,13 +113,13 @@ La app esta pensada para uso local o LAN controlada. Si expones el puerto a inte
 - configura `PUBLIC_HOST`
 - configura `ALLOWED_ORIGINS`
 - abre solo el puerto necesario en firewall/router
-- comparte solo URLs con token
+- comparte el codigo de sala solo con las personas invitadas
 
 ## Como probar
 
 1. Copia un `.mp4`, `.webm`, `.m4v` o `.mkv` a `./videos`.
 2. Ejecuta `npm run dev`.
-3. Abre `http://localhost:5173`.
+3. Abre `http://localhost:8080`.
 4. Crea una sala.
 5. Abre el link compartido en otro navegador.
 6. Prueba play, pausa, seek, chat y reacciones.

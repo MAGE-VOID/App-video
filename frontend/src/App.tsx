@@ -173,7 +173,6 @@ function HomePage({ onOpenRoom }: { onOpenRoom: (roomLocation: string) => void }
 }
 
 function RoomPage({ roomId }: { roomId: string }) {
-  const roomToken = currentRoomToken()
   const [nameDraft, setNameDraft] = useState(() => localStorage.getItem('app-video-chat-name') || '')
   const [viewerName, setViewerName] = useState('')
   const [clientId, setClientId] = useState('')
@@ -184,6 +183,7 @@ function RoomPage({ roomId }: { roomId: string }) {
   const [seekHover, setSeekHover] = useState<SeekHover | null>(null)
   const [volume, setVolume] = useState(1)
   const [notice, setNotice] = useState('')
+  const [mediaNotice, setMediaNotice] = useState('')
   const [users, setUsers] = useState<RoomUser[]>([])
   const [shareUrl, setShareUrl] = useState(window.location.href)
   const [chat, setChat] = useState<ChatMessage[]>([])
@@ -207,9 +207,10 @@ function RoomPage({ roomId }: { roomId: string }) {
   const volumeRef = useRef(1)
   const controlsTimerRef = useRef<number | null>(null)
   const pointerSeekingRef = useRef(false)
+  const fallbackFullscreenRef = useRef(false)
 
   const currentVideo = videos.find((video) => video.id === roomState?.videoId)
-  const mediaSrc = roomState?.videoId ? apiUrl(roomScopedPath(`/media/${encodeURIComponent(roomState.videoId)}`, roomId, roomToken, true)) : undefined
+  const mediaSrc = roomState?.videoId ? apiUrl(roomScopedPath(`/media/${encodeURIComponent(roomState.videoId)}`, roomId, true)) : undefined
   const duration = Math.max(currentVideo?.duration || videoRef.current?.duration || 0, displayTime, dragTime || 0, 1)
   const shownTime = dragTime ?? displayTime
   const visibleUsers = users.length > 0 ? users : clientId ? [{ id: clientId, name: viewerName }] : []
@@ -328,7 +329,7 @@ function RoomPage({ roomId }: { roomId: string }) {
       if (disposed || roomUnavailableRef.current) return
 
       setConnectionStatus(hasOpened ? 'reconnecting' : 'connecting')
-      const ws = new WebSocket(`${WS_BASE}/api/ws?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(roomToken)}&name=${encodeURIComponent(viewerName)}`)
+      const ws = new WebSocket(`${WS_BASE}/api/ws?room=${encodeURIComponent(roomId)}&name=${encodeURIComponent(viewerName)}`)
       wsRef.current = ws
 
       ws.onopen = () => {
@@ -380,7 +381,7 @@ function RoomPage({ roomId }: { roomId: string }) {
       window.clearTimeout(reconnectTimer)
       wsRef.current?.close()
     }
-  }, [applyState, markRoomNotFound, roomId, roomToken, triggerEmojiReactions, viewerName])
+  }, [applyState, markRoomNotFound, roomId, triggerEmojiReactions, viewerName])
 
   useEffect(() => {
     chatListRef.current?.scrollTo({ top: chatListRef.current.scrollHeight })
@@ -394,7 +395,7 @@ function RoomPage({ roomId }: { roomId: string }) {
     const loadRoomDetails = async () => {
       if (stopped || roomUnavailableRef.current) return
       try {
-        const details = await api<RoomDetails>(roomScopedPath(`/api/rooms/${encodeURIComponent(roomId)}`, roomId, roomToken, false))
+        const details = await api<RoomDetails>(roomScopedPath(`/api/rooms/${encodeURIComponent(roomId)}`, roomId, false))
         setUsers(details.users)
         setShareUrl(details.shareUrl)
       } catch (error) {
@@ -412,15 +413,61 @@ function RoomPage({ roomId }: { roomId: string }) {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [markRoomNotFound, roomId, roomToken, viewerName])
+  }, [markRoomNotFound, roomId, viewerName])
 
   useEffect(() => {
     const onFullscreenChange = () => {
-      setIsFullscreen(document.fullscreenElement === watchAreaRef.current)
+      const active = currentFullscreenElement() === watchAreaRef.current
+      if (active) {
+        fallbackFullscreenRef.current = false
+        setIsFullscreen(true)
+        if (isTouchFullscreen()) setIsPanelOpen(false)
+        return
+      }
+      if (!fallbackFullscreenRef.current) setIsFullscreen(false)
     }
     document.addEventListener('fullscreenchange', onFullscreenChange)
-    return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
+    }
   }, [])
+
+  useEffect(() => {
+    if (!isFullscreen) return undefined
+
+    const target = watchAreaRef.current
+    const syncViewportHeight = () => {
+      const height = window.visualViewport?.height || window.innerHeight
+      target?.style.setProperty('--fullscreen-height', `${Math.round(height)}px`)
+    }
+    const onOrientationChange = () => {
+      if (isTouchFullscreen()) setIsPanelOpen(false)
+      window.setTimeout(syncViewportHeight, 100)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !fallbackFullscreenRef.current) return
+      fallbackFullscreenRef.current = false
+      setIsFullscreen(false)
+    }
+
+    document.documentElement.classList.add('app-fullscreen-active')
+    syncViewportHeight()
+    window.addEventListener('resize', syncViewportHeight)
+    window.addEventListener('orientationchange', onOrientationChange)
+    window.addEventListener('keydown', onKeyDown)
+    window.visualViewport?.addEventListener('resize', syncViewportHeight)
+
+    return () => {
+      document.documentElement.classList.remove('app-fullscreen-active')
+      target?.style.removeProperty('--fullscreen-height')
+      window.removeEventListener('resize', syncViewportHeight)
+      window.removeEventListener('orientationchange', onOrientationChange)
+      window.removeEventListener('keydown', onKeyDown)
+      window.visualViewport?.removeEventListener('resize', syncViewportHeight)
+    }
+  }, [isFullscreen])
 
   useEffect(() => {
     const video = videoRef.current
@@ -515,9 +562,19 @@ function RoomPage({ roomId }: { roomId: string }) {
   }
 
   const copyShareUrl = async () => {
-    await navigator.clipboard?.writeText(shareUrl)
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1200)
+    if (!shareUrl) {
+      setNotice('El enlace todavía no está disponible.')
+      return
+    }
+
+    try {
+      await copyText(shareUrl)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1200)
+    } catch {
+      setCopied(false)
+      setNotice('No se pudo copiar el enlace. Mantén presionado el enlace para copiarlo.')
+    }
   }
 
   const togglePlay = () => {
@@ -629,11 +686,29 @@ function RoomPage({ roomId }: { roomId: string }) {
   const toggleFullscreen = async () => {
     const target = watchAreaRef.current
     if (!target) return
-    if (document.fullscreenElement) {
-      await document.exitFullscreen()
-      return
+
+    try {
+      if (currentFullscreenElement()) {
+        await exitDocumentFullscreen()
+        return
+      }
+      if (isFullscreen) {
+        fallbackFullscreenRef.current = false
+        setIsFullscreen(false)
+        return
+      }
+
+      if (isTouchFullscreen()) setIsPanelOpen(false)
+      if (await requestElementFullscreen(target)) return
+
+      fallbackFullscreenRef.current = true
+      setIsFullscreen(true)
+      setNotice('')
+    } catch {
+      fallbackFullscreenRef.current = true
+      setIsFullscreen(true)
+      setNotice('')
     }
-    await target.requestFullscreen()
   }
 
   if (!viewerName) {
@@ -669,11 +744,17 @@ function RoomPage({ roomId }: { roomId: string }) {
               playsInline
               preload="auto"
               src={mediaSrc}
+              onCanPlay={() => setMediaNotice('')}
+              onError={(event) => setMediaNotice(mediaErrorText(event.currentTarget.error))}
+              onLoadStart={() => setMediaNotice('Preparando video...')}
               onLoadedMetadata={() => syncVideoToState(roomState)}
+              onPlaying={() => setMediaNotice('')}
               onTimeUpdate={(event) => {
                 if (dragTime === null) setDisplayTime(event.currentTarget.currentTime)
               }}
+              onWaiting={() => setMediaNotice('Cargando video...')}
             />
+            {mediaNotice && <div className="media-status" role="status">{mediaNotice}</div>}
             <div className="reaction-layer" aria-hidden="true">
               {reactions.map((reaction) => (
                 <span
@@ -701,7 +782,7 @@ function RoomPage({ roomId }: { roomId: string }) {
                     aria-hidden="true"
                     style={{ '--preview-left': `${seekHover.left}%` } as CSSProperties}
                   >
-                    <img src={previewFrameUrl(roomState.videoId, seekHover.time, currentVideo?.modTime || 0, roomId, roomToken)} alt="" draggable={false} />
+                    <img src={previewFrameUrl(roomState.videoId, seekHover.time, currentVideo?.modTime || 0, roomId)} alt="" draggable={false} />
                     <time>{formatClock(seekHover.time)}</time>
                   </div>
                 )}
@@ -780,35 +861,35 @@ function RoomPage({ roomId }: { roomId: string }) {
           {notice && <p className="notice">{notice}</p>}
         </div>
 
+        <button className="panel-backdrop" type="button" aria-label="Cerrar panel" onClick={() => setIsPanelOpen(false)} />
+
         <aside className="share-panel">
+          <button className="mobile-panel-close" type="button" aria-label="Cerrar panel" onClick={() => setIsPanelOpen(false)}>
+            <CloseIcon />
+          </button>
           <div className="room-card">
             <div className="viewer-count">
-              <span>Viendo ahora</span>
-              <strong>{visibleUsers.length}</strong>
-            </div>
-            <div className={`connection-status ${connectionStatus}`} role="status">
-              {connectionStatusLabel(connectionStatus)}
+              <span>
+                <strong>{visibleUsers.length}</strong> viendo
+              </span>
+              <div className={`connection-status ${connectionStatus}`} role="status">
+                {connectionStatusLabel(connectionStatus)}
+              </div>
             </div>
 
             <div className="viewer-person viewer-self">
-              <div>
+              <div className="viewer-name">
                 <b title={selfUser?.name || viewerName}>{selfUser?.name || viewerName}</b>
-                <code>#{shortId(selfUser?.id || clientId)}</code>
+                <span className="self-tag">(tú)</span>
               </div>
-              <div className="viewer-flags">
-                <span className="self-tag">Tú</span>
-                <SyncIndicator user={selfUser} />
-              </div>
+              <SyncIndicator user={selfUser} />
             </div>
 
             {otherUsers.length > 0 && (
               <div className="viewer-list">
                 {otherUsers.map((user) => (
                   <div className="viewer-person" key={user.id}>
-                    <div>
-                      <b title={user.name}>{user.name}</b>
-                      <code>#{shortId(user.id)}</code>
-                    </div>
+                    <b title={user.name}>{user.name}</b>
                     <SyncIndicator user={user} />
                   </div>
                 ))}
@@ -818,7 +899,7 @@ function RoomPage({ roomId }: { roomId: string }) {
 
           <div className="share-card">
             <code className="share-url" title={shareUrl}>
-              {shareUrl}
+              {displayShareUrl(shareUrl)}
             </code>
             <button type="button" onClick={copyShareUrl}>
               {copied ? 'Listo' : 'Copiar'}
@@ -826,19 +907,24 @@ function RoomPage({ roomId }: { roomId: string }) {
           </div>
 
           <div className="events-panel">
-            <div className="events-title">Actividad</div>
-            {events.slice(-2).reverse().map((event) => (
-              <div className="event-row" key={event.id}>
-                <span>{eventText(event)}</span>
-                <code>{formatClock(event.position)}</code>
-              </div>
-            ))}
-            {events.length === 0 && <p>Sin actividad aún.</p>}
+            {events.length > 0 ? (
+              <>
+                <div className="events-title">Actividad</div>
+                {events.slice(-2).reverse().map((event) => (
+                  <div className="event-row" key={event.id}>
+                    <span>{eventText(event)}</span>
+                    <code>{formatClock(event.position)}</code>
+                  </div>
+                ))}
+              </>
+            ) : (
+              <p>Sin actividad</p>
+            )}
           </div>
 
           <div className="chat-panel">
             <div className="chat-list" ref={chatListRef} aria-live="polite">
-              {chat.length === 0 && <div className="chat-empty">Aún no hay mensajes.</div>}
+              {chat.length === 0 && <div className="chat-empty">Sin mensajes</div>}
               {chat.map((message, index) => {
                 const isOwn = message.userId === clientId
                 const repeatsAuthor = chat[index - 1]?.userId === message.userId
@@ -937,6 +1023,14 @@ function PanelIcon() {
   )
 }
 
+function CloseIcon() {
+  return (
+    <svg aria-hidden="true" fill="none" height="18" viewBox="0 0 24 24" width="18">
+      <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" strokeLinecap="round" strokeWidth="2" />
+    </svg>
+  )
+}
+
 function SendIcon() {
   return (
     <svg aria-hidden="true" fill="none" height="18" viewBox="0 0 24 24" width="18">
@@ -979,28 +1073,107 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>
 }
 
-function apiUrl(path: string) {
-  return `${API_BASE}${path}`
+async function copyText(text: string) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return
+    } catch {
+      // HTTP origins and browser permissions can block the Clipboard API.
+    }
+  }
+
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.readOnly = true
+  textarea.style.position = 'fixed'
+  textarea.style.inset = '0 auto auto 0'
+  textarea.style.width = '1px'
+  textarea.style.height = '1px'
+  textarea.style.padding = '0'
+  textarea.style.border = '0'
+  textarea.style.opacity = '0'
+  textarea.style.pointerEvents = 'none'
+  document.body.appendChild(textarea)
+
+  textarea.focus({ preventScroll: true })
+  textarea.select()
+  textarea.setSelectionRange(0, text.length)
+  const copied = document.execCommand('copy')
+  textarea.remove()
+
+  if (!copied) throw new Error('copy command failed')
 }
 
-function currentRoomToken() {
-  return new URLSearchParams(window.location.search).get('token') || ''
+function apiUrl(path: string) {
+  return `${API_BASE}${path}`
 }
 
 function roomLocationFromShareUrl(shareUrl: string | undefined, roomId: string) {
   if (!shareUrl) return `/r/${roomId}`
   try {
     const url = new URL(shareUrl, window.location.origin)
-    return `${url.pathname}${url.search}`
+    return url.pathname
   } catch {
     return `/r/${roomId}`
   }
 }
 
-function roomScopedPath(path: string, roomId: string, token: string, includeRoom: boolean) {
+function displayShareUrl(value: string) {
+  try {
+    const url = new URL(value, window.location.origin)
+    return `${url.host}${url.pathname}`
+  } catch {
+    return value.replace(/^https?:\/\//, '')
+  }
+}
+
+type WebkitFullscreenDocument = Document & {
+  webkitExitFullscreen?: () => Promise<void> | void
+  webkitFullscreenElement?: Element | null
+}
+
+type WebkitFullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void
+}
+
+function currentFullscreenElement() {
+  const webkitDocument = document as WebkitFullscreenDocument
+  return document.fullscreenElement || webkitDocument.webkitFullscreenElement || null
+}
+
+async function requestElementFullscreen(element: HTMLElement) {
+  if (element.requestFullscreen) {
+    try {
+      await element.requestFullscreen()
+      return true
+    } catch {
+      // Safari can expose the standard method while only its prefixed method works.
+    }
+  }
+
+  const requestWebkitFullscreen = (element as WebkitFullscreenElement).webkitRequestFullscreen
+  if (!requestWebkitFullscreen) return false
+  await requestWebkitFullscreen.call(element)
+  return true
+}
+
+async function exitDocumentFullscreen() {
+  const webkitDocument = document as WebkitFullscreenDocument
+  if (document.fullscreenElement && document.exitFullscreen) {
+    await document.exitFullscreen()
+    return
+  }
+  await webkitDocument.webkitExitFullscreen?.call(document)
+}
+
+function isTouchFullscreen() {
+  return window.matchMedia('(max-width: 720px), (max-width: 920px) and (hover: none) and (pointer: coarse)').matches
+}
+
+function roomScopedPath(path: string, roomId: string, includeRoom: boolean) {
   const url = new URL(path, window.location.origin)
   if (includeRoom) url.searchParams.set('room', roomId)
-  if (token) url.searchParams.set('token', token)
   return `${url.pathname}${url.search}`
 }
 
@@ -1048,9 +1221,9 @@ function seekHoverFromRect(rect: DOMRect, clientX: number, duration: number): Se
   }
 }
 
-function previewFrameUrl(videoId: string, time: number, version: number, roomId: string, token: string) {
+function previewFrameUrl(videoId: string, time: number, version: number, roomId: string) {
   const second = Math.max(0, Math.floor(time))
-  return apiUrl(roomScopedPath(`/api/preview-frame/${encodeURIComponent(videoId)}?t=${second}&v=${version}`, roomId, token, true))
+  return apiUrl(roomScopedPath(`/api/preview-frame/${encodeURIComponent(videoId)}?t=${second}&v=${version}`, roomId, true))
 }
 
 function shortId(id: string) {
@@ -1122,6 +1295,13 @@ function eventText(event: RoomEvent) {
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+function mediaErrorText(error: MediaError | null) {
+  if (!error) return 'No se pudo cargar el video.'
+  if (error.code === MediaError.MEDIA_ERR_DECODE) return 'El navegador no pudo decodificar este video.'
+  if (error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return 'El formato del video no es compatible.'
+  return 'No se pudo cargar el video.'
 }
 
 export default App

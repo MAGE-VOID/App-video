@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -80,7 +79,6 @@ type Server struct {
 type RoomSession struct {
 	mu         sync.Mutex
 	state      room.State
-	token      string
 	clients    map[string]*Client
 	chat       []ChatMessage
 	events     []RoomEvent
@@ -224,7 +222,6 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := s.newRoomID()
-	token := randomRoomToken()
 	now := time.Now()
 	session := &RoomSession{
 		state: room.State{
@@ -234,7 +231,6 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 			Version:   1,
 			LastEvent: "room-created",
 		},
-		token:   token,
 		clients: map[string]*Client{},
 		chat:    []ChatMessage{},
 		events:  []RoomEvent{},
@@ -248,8 +244,7 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, map[string]any{
 		"roomId":   id,
-		"token":    token,
-		"shareUrl": s.shareURL(r, id, token),
+		"shareUrl": s.shareURL(r, id),
 		"state":    session.snapshot(),
 	})
 }
@@ -270,7 +265,7 @@ func (s *Server) handleRoom(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"state":    session.snapshot(),
 		"users":    session.users(),
-		"shareUrl": s.shareURL(r, id, session.token),
+		"shareUrl": s.shareURL(r, id),
 	})
 }
 
@@ -297,7 +292,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	mediaPath, err := s.browserMediaPath(r.Context(), videoID, path, info)
+	mediaPath, err := s.browserMediaPath(videoID, path, info)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -429,7 +424,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn:     conn,
 		send:     make(chan any, 32),
 		room:     session,
-		shareURL: s.shareURL(r, roomID, session.token),
+		shareURL: s.shareURL(r, roomID),
 	}
 	if !session.addClient(client) {
 		_ = conn.Close()
@@ -493,7 +488,7 @@ func (r *RoomSession) addClient(c *Client) bool {
 	events := append([]RoomEvent(nil), r.events...)
 	shareURL := c.shareURL
 	if shareURL == "" {
-		shareURL = r.server.publicShareURL(r.state.RoomID, r.token)
+		shareURL = r.server.publicShareURL(r.state.RoomID)
 	}
 	r.mu.Unlock()
 
@@ -828,18 +823,13 @@ func (s *Server) authorizedRoom(w http.ResponseWriter, r *http.Request, roomID s
 		http.Error(w, "room not found", http.StatusNotFound)
 		return nil, false
 	}
-	if !session.validToken(roomToken(r)) {
-		http.Error(w, "invalid room token", http.StatusForbidden)
-		return nil, false
-	}
 	return session, true
 }
 
 func (s *Server) authorizeMediaRequest(w http.ResponseWriter, r *http.Request, videoID string) bool {
 	roomID := r.URL.Query().Get("room")
-	token := roomToken(r)
-	if roomID == "" || token == "" {
-		http.Error(w, "room and token required for media", http.StatusForbidden)
+	if roomID == "" {
+		http.Error(w, "room required for media", http.StatusForbidden)
 		return false
 	}
 	session, ok := s.authorizedRoom(w, r, roomID)
@@ -853,24 +843,10 @@ func (s *Server) authorizeMediaRequest(w http.ResponseWriter, r *http.Request, v
 	return true
 }
 
-func (r *RoomSession) validToken(token string) bool {
-	if token == "" || r.token == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(r.token)) == 1
-}
-
 func (r *RoomSession) hasVideo(videoID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.state.VideoID == videoID
-}
-
-func roomToken(r *http.Request) string {
-	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
-		return token
-	}
-	return strings.TrimSpace(r.Header.Get("X-Room-Token"))
 }
 
 func (s *Server) newRoomID() string {
@@ -949,16 +925,17 @@ func (s *Server) cacheDuration(key durationCacheKey, duration float64) {
 	s.durations[key] = duration
 }
 
-func (s *Server) browserMediaPath(ctx context.Context, videoID string, path string, info os.FileInfo) (string, error) {
+func (s *Server) browserMediaPath(videoID string, path string, info os.FileInfo) (string, error) {
 	if !isMKV(videoID) {
 		return path, nil
 	}
-	return s.cachedMP4(ctx, videoID, path, info)
+	return s.cachedMP4(videoID, path, info)
 }
 
-func (s *Server) cachedMP4(ctx context.Context, videoID string, inputPath string, info os.FileInfo) (string, error) {
+func (s *Server) cachedMP4(videoID string, inputPath string, info os.FileInfo) (string, error) {
 	cacheDir := filepath.Join(os.TempDir(), "app-video-transcoded-media")
-	outputPath := filepath.Join(cacheDir, previewCacheKey(videoID, info)+".mp4")
+	cacheKey := previewCacheKey(videoID, info)
+	outputPath := filepath.Join(cacheDir, cacheKey+".mp4")
 	if stat, err := os.Stat(outputPath); err == nil && stat.Size() > 0 {
 		return outputPath, nil
 	}
@@ -972,8 +949,15 @@ func (s *Server) cachedMP4(ctx context.Context, videoID string, inputPath string
 		return "", err
 	}
 
-	tmpPath := filepath.Join(cacheDir, previewCacheKey(videoID, info)+"-"+randomID()+".tmp.mp4")
-	transcodeCtx, cancel := context.WithTimeout(ctx, transcodeTimeout)
+	staleFiles, _ := filepath.Glob(filepath.Join(cacheDir, cacheKey+"-*.tmp.mp4"))
+	for _, stalePath := range staleFiles {
+		_ = os.Remove(stalePath)
+	}
+
+	tmpPath := filepath.Join(cacheDir, cacheKey+"-"+randomID()+".tmp.mp4")
+	// Browser media requests are routinely canceled and retried while metadata loads.
+	// Keep the shared cache conversion alive so a retry does not restart FFmpeg.
+	transcodeCtx, cancel := context.WithTimeout(context.Background(), transcodeTimeout)
 	defer cancel()
 	if err := s.writeBrowserMP4(transcodeCtx, inputPath, tmpPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -1000,28 +984,11 @@ func (s *Server) writeBrowserMP4(ctx context.Context, inputPath string, outputPa
 		"0:v:0",
 		"-map",
 		"0:a:0?",
-		"-c:v",
-		"copy",
-		"-c:a",
-		"aac",
-		"-b:a",
-		"160k",
-		"-movflags",
-		"+faststart",
-		"-y",
-		outputPath,
 	}
-	if !s.canCopyVideo(inputPath) {
-		args = []string{
-			"-hide_banner",
-			"-loglevel",
-			"error",
-			"-i",
-			inputPath,
-			"-map",
-			"0:v:0",
-			"-map",
-			"0:a:0?",
+	if s.canCopyVideo(inputPath) {
+		args = append(args, "-c:v", "copy")
+	} else {
+		args = append(args,
 			"-c:v",
 			"libx264",
 			"-preset",
@@ -1030,16 +997,20 @@ func (s *Server) writeBrowserMP4(ctx context.Context, inputPath string, outputPa
 			"20",
 			"-pix_fmt",
 			"yuv420p",
+		)
+	}
+	if s.canCopyAudio(inputPath) {
+		args = append(args, "-c:a", "copy")
+	} else {
+		args = append(args,
 			"-c:a",
 			"aac",
 			"-b:a",
 			"160k",
-			"-movflags",
-			"+faststart",
-			"-y",
-			outputPath,
-		}
+		)
 	}
+	args = append(args, "-sn", "-movflags", "+faststart", "-y", outputPath)
+
 	out, err := exec.CommandContext(ctx, s.cfg.FFmpegPath, args...).CombinedOutput()
 	if err != nil {
 		message := strings.TrimSpace(string(out))
@@ -1055,6 +1026,16 @@ func (s *Server) writeBrowserMP4(ctx context.Context, inputPath string, outputPa
 }
 
 func (s *Server) canCopyVideo(path string) bool {
+	codec, ok := s.primaryCodec(path, "v:0")
+	return ok && strings.EqualFold(codec, "h264")
+}
+
+func (s *Server) canCopyAudio(path string) bool {
+	codec, ok := s.primaryCodec(path, "a:0")
+	return ok && strings.EqualFold(codec, "aac")
+}
+
+func (s *Server) primaryCodec(path string, stream string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(
@@ -1063,7 +1044,7 @@ func (s *Server) canCopyVideo(path string) bool {
 		"-v",
 		"error",
 		"-select_streams",
-		"v:0",
+		stream,
 		"-show_entries",
 		"stream=codec_name",
 		"-of",
@@ -1071,9 +1052,10 @@ func (s *Server) canCopyVideo(path string) bool {
 		path,
 	).Output()
 	if err != nil {
-		return false
+		return "", false
 	}
-	return strings.EqualFold(strings.TrimSpace(string(out)), "h264")
+	codec := strings.TrimSpace(string(out))
+	return codec, codec != ""
 }
 
 func (s *Server) ffprobePath() string {
@@ -1106,18 +1088,18 @@ func (s *Server) videoPath(videoID string) (string, error) {
 	return path, nil
 }
 
-func (s *Server) shareURL(r *http.Request, roomID string, token string) string {
+func (s *Server) shareURL(r *http.Request, roomID string) string {
 	if s.cfg.PublicHost != "" {
-		return s.publicShareURL(roomID, token)
+		return s.publicShareURL(roomID)
 	}
 	if origin := s.shareOrigin(r); origin != "" {
-		return addTokenParam(origin+"/r/"+roomID, token)
+		return origin + "/r/" + roomID
 	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	return addTokenParam(fmt.Sprintf("%s://%s/r/%s", scheme, r.Host, roomID), token)
+	return fmt.Sprintf("%s://%s/r/%s", scheme, r.Host, roomID)
 }
 
 func (s *Server) shareOrigin(r *http.Request) string {
@@ -1132,7 +1114,7 @@ func (s *Server) shareOrigin(r *http.Request) string {
 	return normalized
 }
 
-func (s *Server) publicShareURL(roomID string, token string) string {
+func (s *Server) publicShareURL(roomID string) string {
 	host := s.cfg.PublicHost
 	if host == "" {
 		host = s.detectPublicHost()
@@ -1140,7 +1122,7 @@ func (s *Server) publicShareURL(roomID string, token string) string {
 	if host == "" {
 		host = "localhost:" + s.cfg.Port
 	}
-	return addTokenParam(withScheme(host)+"/r/"+roomID, token)
+	return withScheme(host) + "/r/" + roomID
 }
 
 func (s *Server) detectPublicHost() string {
@@ -1176,20 +1158,6 @@ func withScheme(host string) string {
 		return strings.TrimRight(host, "/")
 	}
 	return "http://" + strings.TrimRight(host, "/")
-}
-
-func addTokenParam(rawURL string, token string) string {
-	if token == "" {
-		return rawURL
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	query := parsed.Query()
-	query.Set("token", token)
-	parsed.RawQuery = query.Encode()
-	return parsed.String()
 }
 
 func (s *Server) allowOrigin(origin string, requestHost string) bool {
@@ -1405,7 +1373,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Room-Token")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -1457,17 +1425,9 @@ func randomID() string {
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
-func randomRoomToken() string {
-	var b [18]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 36)
-	}
-	return base64.RawURLEncoding.EncodeToString(b[:])
-}
-
 func randomRoomID() string {
 	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-	var b [7]byte
+	var b [5]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return strconv.FormatInt(time.Now().UnixNano(), 36)
 	}

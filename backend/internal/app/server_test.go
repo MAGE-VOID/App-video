@@ -158,27 +158,35 @@ func TestVideoPathRejectsUnsafeAndUnsupportedNames(t *testing.T) {
 	}
 }
 
-func TestMediaRequiresRoomToken(t *testing.T) {
+func TestMediaRequiresRoom(t *testing.T) {
 	r, _ := newControlFixture(t)
 	req := httptest.NewRequest(http.MethodGet, "/media/one.mp4", nil)
 	rec := httptest.NewRecorder()
 
 	if r.server.authorizeMediaRequest(rec, req, "one.mp4") {
-		t.Fatal("expected media without room token to be rejected")
+		t.Fatal("expected media without room to be rejected")
 	}
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }
 
-func TestMediaAcceptsValidRoomToken(t *testing.T) {
+func TestMediaAcceptsValidRoom(t *testing.T) {
 	r, _ := newControlFixture(t)
 	r.server.rooms[r.state.RoomID] = r
-	req := httptest.NewRequest(http.MethodGet, "/media/one.mp4?room=room1&token=token", nil)
+	req := httptest.NewRequest(http.MethodGet, "/media/one.mp4?room=room1", nil)
 	rec := httptest.NewRecorder()
 
 	if !r.server.authorizeMediaRequest(rec, req, "one.mp4") {
-		t.Fatalf("expected valid room token to authorize media, status=%d body=%q", rec.Code, rec.Body.String())
+		t.Fatalf("expected valid room to authorize media, status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRandomRoomIDHasFiveCharacters(t *testing.T) {
+	for range 100 {
+		if id := randomRoomID(); len(id) != 5 {
+			t.Fatalf("room id %q has length %d, want 5", id, len(id))
+		}
 	}
 }
 
@@ -234,10 +242,10 @@ func TestAllowOriginAllowsConfiguredPublicHostAcrossDevPort(t *testing.T) {
 func TestShareURLPrefersBrowserOrigin(t *testing.T) {
 	s := NewServer(Config{})
 	req := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/rooms", nil)
-	req.Header.Set("Origin", "http://100.110.134.102:5173")
+	req.Header.Set("Origin", "http://100.110.134.102:8080")
 
-	got := s.shareURL(req, "abc123", "token123")
-	want := "http://100.110.134.102:5173/r/abc123?token=token123"
+	got := s.shareURL(req, "a7K2p")
+	want := "http://100.110.134.102:8080/r/a7K2p"
 	if got != want {
 		t.Fatalf("share url = %q, want %q", got, want)
 	}
@@ -248,8 +256,8 @@ func TestShareURLPublicHostOverridesBrowserOrigin(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/rooms", nil)
 	req.Header.Set("Origin", "http://100.110.134.102:5173")
 
-	got := s.shareURL(req, "abc123", "token123")
-	want := "https://watch.example/r/abc123?token=token123"
+	got := s.shareURL(req, "a7K2p")
+	want := "https://watch.example/r/a7K2p"
 	if got != want {
 		t.Fatalf("share url = %q, want %q", got, want)
 	}
@@ -259,8 +267,8 @@ func TestShareURLFallsBackToRequestHostWithoutOrigin(t *testing.T) {
 	s := NewServer(Config{})
 	req := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/rooms", nil)
 
-	got := s.shareURL(req, "abc123", "token123")
-	want := "http://localhost:8080/r/abc123?token=token123"
+	got := s.shareURL(req, "a7K2p")
+	want := "http://localhost:8080/r/a7K2p"
 	if got != want {
 		t.Fatalf("share url = %q, want %q", got, want)
 	}
@@ -290,7 +298,6 @@ func newControlFixture(t *testing.T) (*RoomSession, *Client) {
 			Version:     7,
 			LastEvent:   "initial",
 		},
-		token:   "token",
 		clients: map[string]*Client{},
 		events:  []RoomEvent{},
 		server:  s,
