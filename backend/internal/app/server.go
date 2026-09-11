@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -46,7 +47,6 @@ const (
 	probeTimeout         = 5 * time.Second
 	previewTimeout       = 15 * time.Second
 	previewConcurrency   = 2
-	transcodeTimeout     = 6 * time.Hour
 	mediaWriteTimeout    = 6 * time.Hour
 )
 
@@ -73,7 +73,6 @@ type Server struct {
 	publicHost   string
 	durationMu   sync.Mutex
 	durations    map[durationCacheKey]float64
-	transcodeMu  sync.Mutex
 }
 
 type RoomSession struct {
@@ -287,20 +286,24 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	}
-	mediaPath, err := s.browserMediaPath(videoID, path, info)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	if isMKV(videoID) {
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Accept-Ranges", "none")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		started, err := s.streamBrowserMP4(r.Context(), w, path, mediaStart(r.URL.Query().Get("start")))
+		if err != nil && r.Context().Err() == nil {
+			log.Printf("mkv stream failed for %q: %v", videoID, err)
+			if !started {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+		}
+		return
 	}
-	http.ServeFile(w, r, mediaPath)
+	http.ServeFile(w, r, path)
 }
 
 func (s *Server) handlePreviewFrame(w http.ResponseWriter, r *http.Request) {
@@ -925,66 +928,28 @@ func (s *Server) cacheDuration(key durationCacheKey, duration float64) {
 	s.durations[key] = duration
 }
 
-func (s *Server) browserMediaPath(videoID string, path string, info os.FileInfo) (string, error) {
-	if !isMKV(videoID) {
-		return path, nil
-	}
-	return s.cachedMP4(videoID, path, info)
-}
-
-func (s *Server) cachedMP4(videoID string, inputPath string, info os.FileInfo) (string, error) {
-	cacheDir := filepath.Join(os.TempDir(), "app-video-transcoded-media")
-	cacheKey := previewCacheKey(videoID, info)
-	outputPath := filepath.Join(cacheDir, cacheKey+".mp4")
-	if stat, err := os.Stat(outputPath); err == nil && stat.Size() > 0 {
-		return outputPath, nil
-	}
-
-	s.transcodeMu.Lock()
-	defer s.transcodeMu.Unlock()
-	if stat, err := os.Stat(outputPath); err == nil && stat.Size() > 0 {
-		return outputPath, nil
-	}
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		return "", err
-	}
-
-	staleFiles, _ := filepath.Glob(filepath.Join(cacheDir, cacheKey+"-*.tmp.mp4"))
-	for _, stalePath := range staleFiles {
-		_ = os.Remove(stalePath)
-	}
-
-	tmpPath := filepath.Join(cacheDir, cacheKey+"-"+randomID()+".tmp.mp4")
-	// Browser media requests are routinely canceled and retried while metadata loads.
-	// Keep the shared cache conversion alive so a retry does not restart FFmpeg.
-	transcodeCtx, cancel := context.WithTimeout(context.Background(), transcodeTimeout)
-	defer cancel()
-	if err := s.writeBrowserMP4(transcodeCtx, inputPath, tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := os.Rename(tmpPath, outputPath); err != nil {
-		_ = os.Remove(tmpPath)
-		if stat, statErr := os.Stat(outputPath); statErr == nil && stat.Size() > 0 {
-			return outputPath, nil
-		}
-		return "", err
-	}
-	return outputPath, nil
-}
-
-func (s *Server) writeBrowserMP4(ctx context.Context, inputPath string, outputPath string) error {
+func (s *Server) streamBrowserMP4(ctx context.Context, w io.Writer, inputPath string, start float64) (bool, error) {
 	args := []string{
 		"-hide_banner",
 		"-loglevel",
 		"error",
+		"-nostdin",
+		"-fflags",
+		"+genpts+discardcorrupt",
+	}
+	if start > 0 {
+		// With copied video, accurate seek drops pre-roll audio but must retain video
+		// from the preceding keyframe. Preserve both so their timestamps stay aligned.
+		args = append(args, "-noaccurate_seek", "-ss", strconv.FormatFloat(start, 'f', 3, 64))
+	}
+	args = append(args,
 		"-i",
 		inputPath,
 		"-map",
 		"0:v:0",
 		"-map",
 		"0:a:0?",
-	}
+	)
 	if s.canCopyVideo(inputPath) {
 		args = append(args, "-c:v", "copy")
 	} else {
@@ -1003,26 +968,64 @@ func (s *Server) writeBrowserMP4(ctx context.Context, inputPath string, outputPa
 		args = append(args, "-c:a", "copy")
 	} else {
 		args = append(args,
+			"-af",
+			"aresample=async=1000",
 			"-c:a",
 			"aac",
 			"-b:a",
 			"160k",
 		)
 	}
-	args = append(args, "-sn", "-movflags", "+faststart", "-y", outputPath)
+	args = append(args,
+		"-sn",
+		"-movflags",
+		"+frag_keyframe+empty_moov+default_base_moof",
+		"-f",
+		"mp4",
+		"pipe:1",
+	)
 
-	out, err := exec.CommandContext(ctx, s.cfg.FFmpegPath, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, s.cfg.FFmpegPath, args...)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		message := strings.TrimSpace(string(out))
-		if message == "" {
-			message = err.Error()
-		}
-		if ctx.Err() == context.DeadlineExceeded {
-			message = "mkv conversion timed out"
-		}
-		return errors.New(message)
+		return false, err
 	}
-	return nil
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+
+	buffer := make([]byte, 32*1024)
+	n, readErr := io.ReadAtLeast(stdout, buffer, 1)
+	started := n > 0
+	if started {
+		if _, err := w.Write(buffer[:n]); err != nil {
+			_ = cmd.Wait()
+			return true, err
+		}
+		_, readErr = io.CopyBuffer(w, stdout, buffer)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return started, readErr
+	}
+	if waitErr != nil {
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = waitErr.Error()
+		}
+		return started, errors.New(message)
+	}
+	return started, nil
+}
+
+func mediaStart(raw string) float64 {
+	start, err := strconv.ParseFloat(raw, 64)
+	if err != nil || start < 0 || math.IsNaN(start) || math.IsInf(start, 0) {
+		return 0
+	}
+	return start
 }
 
 func (s *Server) canCopyVideo(path string) bool {

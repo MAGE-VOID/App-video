@@ -231,6 +231,26 @@ func TestAllowOriginHonorsExplicitList(t *testing.T) {
 	}
 }
 
+func TestMediaStart(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want float64
+	}{
+		{raw: "", want: 0},
+		{raw: "3600.5", want: 3600.5},
+		{raw: "-1", want: 0},
+		{raw: "NaN", want: 0},
+		{raw: "+Inf", want: 0},
+		{raw: "invalid", want: 0},
+	}
+
+	for _, test := range tests {
+		if got := mediaStart(test.raw); got != test.want {
+			t.Errorf("mediaStart(%q) = %v, want %v", test.raw, got, test.want)
+		}
+	}
+}
+
 func TestAllowOriginAllowsConfiguredPublicHostAcrossDevPort(t *testing.T) {
 	s := NewServer(Config{PublicHost: "190.233.31.68:8080"})
 

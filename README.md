@@ -2,7 +2,7 @@
 
 Aplicacion web tipo Teleparty para ver videos locales sincronizados en navegador.
 
-La arquitectura actual usa reproduccion del navegador desde `/media`, WebSocket para estado/chat/sincronizacion y FFmpeg para duracion, miniaturas y conversion local de `.mkv` a MP4 compatible. No usa VLC, HLS ni WebRTC.
+La arquitectura actual usa reproduccion del navegador desde `/media`, WebSocket para estado/chat/sincronizacion y FFmpeg para duracion, miniaturas y streaming compatible de archivos `.mkv`. No usa VLC, HLS ni WebRTC.
 
 ## Requisitos
 
@@ -10,7 +10,7 @@ La arquitectura actual usa reproduccion del navegador desde `/media`, WebSocket 
 - Node.js 22+
 - FFmpeg instalado o `FFMPEG_PATH` apuntando al binario. En esta maquina se usa `D:/ffmpeg/bin/ffmpeg.exe`.
 - Videos compatibles directos: `.mp4`, `.webm`, `.m4v`
-- Videos `.mkv` soportados mediante conversion/cache local con FFmpeg
+- Videos `.mkv` soportados mediante MP4 fragmentado generado por FFmpeg bajo demanda
 
 ## Instalacion
 
@@ -80,7 +80,7 @@ Formatos aceptados:
 .mp4 .webm .m4v .mkv
 ```
 
-Los `.mkv` se convierten automaticamente a MP4 la primera vez que se reproducen y se guardan en cache temporal del sistema. La primera carga puede tardar segun el tamano del archivo y la velocidad del equipo. `.avi` no se lista.
+Los `.mkv` se remuxean o transcodifican a MP4 fragmentado mientras se reproducen. No es necesario esperar la conversion completa: al hacer seek, el servidor inicia un nuevo stream desde ese punto. `.avi` no se lista.
 
 ## Variables de entorno
 

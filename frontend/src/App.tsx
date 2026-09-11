@@ -62,6 +62,12 @@ type SeekHover = {
   left: number
 }
 
+type StreamRequest = {
+  videoId: string
+  start: number
+  revision: number
+}
+
 type ServerMessage =
   | { type: 'hello'; clientId: string; state: RoomState; videos: VideoFile[]; users: RoomUser[]; shareUrl: string; chat: ChatMessage[]; events: RoomEvent[] }
   | { type: 'state'; state: RoomState }
@@ -195,6 +201,7 @@ function RoomPage({ roomId }: { roomId: string }) {
   const [isPanelOpen, setIsPanelOpen] = useState(true)
   const [controlsVisible, setControlsVisible] = useState(true)
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('idle')
+  const [streamRequest, setStreamRequest] = useState<StreamRequest>({ videoId: '', start: 0, revision: 0 })
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const watchAreaRef = useRef<HTMLDivElement | null>(null)
@@ -208,15 +215,38 @@ function RoomPage({ roomId }: { roomId: string }) {
   const controlsTimerRef = useRef<number | null>(null)
   const pointerSeekingRef = useRef(false)
   const fallbackFullscreenRef = useRef(false)
+  const roomStateRef = useRef<RoomState | null>(null)
+  const streamRequestRef = useRef<StreamRequest>({ videoId: '', start: 0, revision: 0 })
 
   const currentVideo = videos.find((video) => video.id === roomState?.videoId)
-  const mediaSrc = roomState?.videoId ? apiUrl(roomScopedPath(`/media/${encodeURIComponent(roomState.videoId)}`, roomId, true)) : undefined
+  const activeStream = streamRequest.videoId === roomState?.videoId ? streamRequest : { videoId: roomState?.videoId || '', start: 0, revision: 0 }
+  const mediaPath = roomState?.videoId
+    ? `/media/${encodeURIComponent(roomState.videoId)}${isMKVVideo(roomState.videoId) ? `?start=${activeStream.start}&stream=${activeStream.revision}` : ''}`
+    : ''
+  const mediaSrc = mediaPath ? apiUrl(roomScopedPath(mediaPath, roomId, true)) : undefined
   const duration = Math.max(currentVideo?.duration || videoRef.current?.duration || 0, displayTime, dragTime || 0, 1)
   const shownTime = dragTime ?? displayTime
   const visibleUsers = users.length > 0 ? users : clientId ? [{ id: clientId, name: viewerName }] : []
   const selfUser = visibleUsers.find((user) => user.id === clientId)
   const otherUsers = visibleUsers.filter((user) => user.id !== clientId)
   const isConnected = connectionStatus === 'open'
+
+  const startMKVStream = useCallback((videoId: string, time: number, force = false) => {
+    if (!isMKVVideo(videoId)) return
+    const start = Math.max(0, Math.round(time * 10) / 10)
+    const current = streamRequestRef.current
+    if (!force && current.videoId === videoId && Math.abs(current.start - start) < 0.25) return
+
+    const next = { videoId, start, revision: current.revision + 1 }
+    streamRequestRef.current = next
+    setStreamRequest(next)
+  }, [])
+
+  const absoluteVideoTime = useCallback((video: HTMLVideoElement) => {
+    const videoId = roomStateRef.current?.videoId || ''
+    const stream = streamRequestRef.current
+    return isMKVVideo(videoId) && stream.videoId === videoId ? stream.start + video.currentTime : video.currentTime
+  }, [])
 
   const markRoomNotFound = useCallback(() => {
     roomUnavailableRef.current = true
@@ -230,11 +260,18 @@ function RoomPage({ roomId }: { roomId: string }) {
       const video = videoRef.current
       if (!video || !state) return
 
-      const maxTime = Math.max(video.duration || 0, 1)
-      const target = clamp(effectiveTime(state, serverOffsetRef.current), 0, maxTime)
-      const drift = Math.abs(video.currentTime - target)
+      const target = Math.max(0, effectiveTime(state, serverOffsetRef.current))
+      const stream = streamRequestRef.current
+      const streamedMKV = isMKVVideo(state.videoId) && stream.videoId === state.videoId
+      const current = streamedMKV ? stream.start + video.currentTime : video.currentTime
+      const localTarget = streamedMKV ? target - stream.start : clamp(target, 0, Math.max(video.duration || 0, 1))
+      const drift = Math.abs(current - target)
       if (drift > syncSeekThreshold(state)) {
-        video.currentTime = target
+        if (streamedMKV && !canSeekStreamTo(video, localTarget)) {
+          startMKVStream(state.videoId, target)
+        } else {
+          video.currentTime = Math.max(0, localTarget)
+        }
       }
 
       video.volume = volumeRef.current
@@ -246,31 +283,44 @@ function RoomPage({ roomId }: { roomId: string }) {
         video.pause()
       }
     },
-    [],
+    [startMKVStream],
   )
 
   const correctPlaybackDrift = useCallback(() => {
     const video = videoRef.current
     if (!video || !roomState || dragTime !== null || !Number.isFinite(video.currentTime)) return
 
-    const maxTime = Math.max(video.duration || 0, 1)
-    const target = clamp(effectiveTime(roomState, serverOffsetRef.current), 0, maxTime)
-    const drift = Math.abs(video.currentTime - target)
+    const target = Math.max(0, effectiveTime(roomState, serverOffsetRef.current))
+    const stream = streamRequestRef.current
+    const streamedMKV = isMKVVideo(roomState.videoId) && stream.videoId === roomState.videoId
+    const current = streamedMKV ? stream.start + video.currentTime : video.currentTime
+    const localTarget = streamedMKV ? target - stream.start : clamp(target, 0, Math.max(video.duration || 0, 1))
+    const drift = Math.abs(current - target)
     if (drift > syncSeekThreshold(roomState)) {
-      video.currentTime = target
+      if (streamedMKV && !canSeekStreamTo(video, localTarget)) {
+        startMKVStream(roomState.videoId, target)
+      } else {
+        video.currentTime = Math.max(0, localTarget)
+      }
       setDisplayTime(target)
     }
-  }, [dragTime, roomState])
+  }, [dragTime, roomState, startMKVStream])
 
   const applyState = useCallback(
     (state: RoomState) => {
       serverOffsetRef.current = Date.now() - state.serverTime
+      const previous = roomStateRef.current
+      const target = Math.max(0, effectiveTime(state, serverOffsetRef.current))
+      if (isMKVVideo(state.videoId) && (previous?.videoId !== state.videoId || ((state.lastEvent === 'seek' || state.lastEvent === 'restart') && previous?.version !== state.version))) {
+        startMKVStream(state.videoId, target)
+      }
+      roomStateRef.current = state
       setRoomState(state)
-      setDisplayTime(effectiveTime(state, serverOffsetRef.current))
+      setDisplayTime(target)
       setNotice(state.error || '')
       window.setTimeout(() => syncVideoToState(state), 0)
     },
-    [syncVideoToState],
+    [startMKVStream, syncVideoToState],
   )
 
   const triggerEmojiReactions = useCallback((text: string) => {
@@ -481,10 +531,10 @@ function RoomPage({ roomId }: { roomId: string }) {
     const timer = window.setInterval(() => {
       const video = videoRef.current
       if (!video || dragTime !== null) return
-      setDisplayTime(video.currentTime)
+      setDisplayTime(absoluteVideoTime(video))
     }, 250)
     return () => window.clearInterval(timer)
-  }, [dragTime])
+  }, [absoluteVideoTime, dragTime])
 
   const sendControl = useCallback((action: string, time: number) => {
     const ws = wsRef.current
@@ -506,8 +556,8 @@ function RoomPage({ roomId }: { roomId: string }) {
     const ws = wsRef.current
     const video = videoRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN || !video || !Number.isFinite(video.currentTime)) return
-    ws.send(JSON.stringify({ type: 'sync-status', time: video.currentTime }))
-  }, [])
+    ws.send(JSON.stringify({ type: 'sync-status', time: absoluteVideoTime(video) }))
+  }, [absoluteVideoTime])
 
   useEffect(() => {
     if (!viewerName || !mediaSrc) return undefined
@@ -580,20 +630,21 @@ function RoomPage({ roomId }: { roomId: string }) {
   const togglePlay = () => {
     const video = videoRef.current
     if (!video || !roomState) return
+    const currentTime = absoluteVideoTime(video)
 
     if (roomState.isPlaying) {
-      if (!sendControl('pause', video.currentTime)) return
+      if (!sendControl('pause', currentTime)) return
       video.pause()
-      setRoomState({ ...roomState, isPlaying: false, currentTime: video.currentTime, serverTime: Date.now(), updatedAt: Date.now() })
+      setRoomState({ ...roomState, isPlaying: false, currentTime, serverTime: Date.now(), updatedAt: Date.now() })
       sendSyncStatus()
       return
     }
 
-    if (!sendControl('play', video.currentTime)) return
+    if (!sendControl('play', currentTime)) return
     video.volume = volume
     video.muted = volume === 0
     void video.play().catch(() => setNotice('Pulsa Play otra vez para activar audio/video.'))
-    setRoomState({ ...roomState, isPlaying: true, currentTime: video.currentTime, serverTime: Date.now(), updatedAt: Date.now() })
+    setRoomState({ ...roomState, isPlaying: true, currentTime, serverTime: Date.now(), updatedAt: Date.now() })
     sendSyncStatus()
   }
 
@@ -602,12 +653,17 @@ function RoomPage({ roomId }: { roomId: string }) {
     const next = clamp(time, 0, duration)
     setDragTime(null)
     if (!sendControl('seek', next)) {
-      setDisplayTime(video?.currentTime ?? displayTime)
+      setDisplayTime(video ? absoluteVideoTime(video) : displayTime)
       return
     }
     setDisplayTime(next)
-    if (video) video.currentTime = next
-    window.setTimeout(sendSyncStatus, 0)
+    if (roomState?.videoId && isMKVVideo(roomState.videoId)) {
+      video?.pause()
+      startMKVStream(roomState.videoId, next, true)
+    } else if (video) {
+      video.currentTime = next
+      window.setTimeout(sendSyncStatus, 0)
+    }
   }
 
   const showSeekHover = (hover: SeekHover) => {
@@ -750,7 +806,7 @@ function RoomPage({ roomId }: { roomId: string }) {
               onLoadedMetadata={() => syncVideoToState(roomState)}
               onPlaying={() => setMediaNotice('')}
               onTimeUpdate={(event) => {
-                if (dragTime === null) setDisplayTime(event.currentTarget.currentTime)
+                if (dragTime === null) setDisplayTime(absoluteVideoTime(event.currentTarget))
               }}
               onWaiting={() => setMediaNotice('Cargando video...')}
             />
@@ -1219,6 +1275,19 @@ function seekHoverFromRect(rect: DOMRect, clientX: number, duration: number): Se
     time: ratio * Math.max(duration, 1),
     left: clamp(ratio * 100, 7, 93),
   }
+}
+
+function isMKVVideo(videoId: string) {
+  return videoId.toLowerCase().endsWith('.mkv')
+}
+
+function canSeekStreamTo(video: HTMLVideoElement, time: number) {
+  if (time < 0) return false
+  if (Math.abs(video.currentTime - time) <= 10) return true
+  for (let index = 0; index < video.buffered.length; index += 1) {
+    if (time >= video.buffered.start(index) && time <= video.buffered.end(index)) return true
+  }
+  return false
 }
 
 function previewFrameUrl(videoId: string, time: number, version: number, roomId: string) {
